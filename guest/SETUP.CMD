@@ -91,7 +91,7 @@ rem ---- 4. clipboard ---------------------------------------------------------
 echo.
 echo [4/6] Clipboard sharing
 if not exist "%~dp0clipboard\vdagent" (
-  echo   Skipped (not on this disc - run Setup on the Mac again to add it).
+  echo   Skipped ^(not on this disc - run Setup on the Mac again to add it^).
   goto :audio
 )
 for /f "tokens=4-5 delims=[]. " %%a in ('ver') do set "NTVER=%%a.%%b"
@@ -132,7 +132,7 @@ rem ---- 6. GPU name --------------------------------------------------------
 echo.
 echo [6/6] GPU name in Device Manager / dxdiag
 if not exist "%~dp0gpuname\SETGPU.CMD" (
-  echo   Skipped (no gpuname folder on the disc).
+  echo   Skipped ^(no gpuname folder on the disc^).
   goto :done
 )
 call "%~dp0gpuname\SETGPU.CMD" >>"%LOG%" 2>&1
