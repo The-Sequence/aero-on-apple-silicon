@@ -8,6 +8,7 @@
 #   MODE=install ISO=/path/to/windows.iso   install Windows from your own ISO
 #   MODE=setup                              boot with guest-tools.iso attached
 #   MODE=run (default)                      boot the installed system
+#   MODE=check                              same as run (used by the control screen)
 #
 set -euo pipefail
 
@@ -230,11 +231,13 @@ case "$MODE" in
     fi
     args+=( -boot order=c,menu=on )
     ;;
-  run)
+  run|check)
+    # "check" is the control screen's name for the first boot after driver
+    # setup, while it waits for Windows to report back. It is a normal boot.
     args+=( -boot order=c,menu=on )
     ;;
   *)
-    echo "Unknown MODE=$MODE (use run, setup or install)" >&2
+    echo "Unknown MODE=$MODE (use run, check, setup or install)" >&2
     exit 1
     ;;
 esac
