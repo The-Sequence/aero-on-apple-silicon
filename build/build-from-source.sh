@@ -21,7 +21,7 @@ for arg in "$@"; do
         --d3d11) BUILD_D3D11=1 ;;
         -h|--help)
             echo "Usage: $0 [--hvdbt] [--d3d11|--no-d3d11]"
-            echo "  --hvdbt     Build high-performance HVDBT QEMU 11.1.50 (requires Xcode/Swift, nasm, lld)"
+            echo "  --hvdbt     Build high-performance HVDBT QEMU 11.1.50 tracking HVDBT_REF=aero-svga3d (requires Xcode/Swift, nasm, lld)"
             echo "  --d3d11     Also ship libdxvk_d3d11.0.dylib + libdxvk_dxgi.0.dylib for vgpu=10/11 (default)"
             echo "  --no-d3d11  Ship D3D9 only (for Vista/Win7 vgpu=9)"
             exit 0
@@ -38,8 +38,8 @@ JOBS="$(sysctl -n hw.perflevel0.logicalcpu 2>/dev/null || sysctl -n hw.ncpu)"
 QEMU_VER=9.2.2
 QEMU_TARBALL_URL="https://download.qemu.org/qemu-$QEMU_VER.tar.xz"
 HVDBT_REPO="${HVDBT_REPO:-https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon.git}"
-HVDBT_BRANCH="${HVDBT_BRANCH:-aero-svga3d}"
-HVDBT_COMMIT="${HVDBT_COMMIT:-83e6b58d149cd9262217ddc2afc8def1ee3ef24e}"
+# Track the permanent aero-svga3d branch by default; override with HVDBT_REF (or legacy HVDBT_COMMIT / HVDBT_BRANCH).
+HVDBT_REF="${HVDBT_REF:-${HVDBT_COMMIT:-${HVDBT_BRANCH:-aero-svga3d}}}"
 DXVK_REPO="https://github.com/doitsujin/dxvk.git"
 DXVK_COMMIT="40e01640396d03f9fddeb697f5ee00ae893ecb75"
 DXBC_SPIRV_COMMIT="bf14419e5fa7eacb817b7b632f03cb61d61bbad7"
@@ -63,12 +63,24 @@ mkdir -p "$WORK" "$RUNTIME/bin" "$RUNTIME/lib" "$RUNTIME/share/qemu"
 
 # ----------------------------------------------------------------- QEMU
 if [ "$HVDBT" = "1" ]; then
-    say "High-performance HVDBT QEMU 11.1.50 ($HVDBT_BRANCH @ ${HVDBT_COMMIT:0:8})"
+    say "High-performance HVDBT QEMU 11.1.50 ($HVDBT_REF)"
     cd "$WORK"
-    if [ ! -d "$WORK/hvdbt" ]; then
-        git clone --branch "$HVDBT_BRANCH" "$HVDBT_REPO" "$WORK/hvdbt"
+    if [ ! -d "$WORK/hvdbt/.git" ]; then
+        rm -rf "$WORK/hvdbt"
+        git init "$WORK/hvdbt"
+        git -C "$WORK/hvdbt" remote add origin "$HVDBT_REPO"
+    else
+        git -C "$WORK/hvdbt" remote set-url origin "$HVDBT_REPO"
     fi
-    ( cd "$WORK/hvdbt" && git fetch origin "$HVDBT_BRANCH" && git checkout "$HVDBT_COMMIT" )
+    (
+        cd "$WORK/hvdbt"
+        if git fetch --depth 1 origin "$HVDBT_REF"; then
+            git checkout --detach FETCH_HEAD
+        else
+            git fetch origin aero-svga3d
+            git checkout --detach "$HVDBT_REF"
+        fi
+    )
     say "Building HybridHypervisor engine (libEngine.a)"
     ( cd "$WORK/hvdbt" && ./Source/scripts/build-hybrid-engine Source/Build/HybridEngine --library-only )
     if [ ! -f "$WORK/hvdbt/Source/Build/qemu-aero-hvdbt/build.ninja" ]; then

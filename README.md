@@ -24,7 +24,7 @@ The x86 CPU is still emulated (QEMU TCG), because Apple Silicon cannot virtualiz
 - **Copy and paste between the Mac and Windows** (clipboard sharing through SPICE).
 - **DirectX 11 (Feature Level 11_0) & WDDM 2.0 (`vgpu=11`)** on Windows 10 / 11 / Server 2022 with VMware Tools 13.x (`vm3dmp.sys` 9.17.x) + DXVK D3D11/DXGI on MoltenVK.
 - **High-throughput networking (10×–72× faster on default `e1000` + SLIRP)** via end-to-end SLIRP backpressure and virtual interrupt moderation capping (up to ~647 MB/s push / ~752 MB/s HTTP pull without changing guest NIC drivers).
-- **Optional High-Performance HVDBT QEMU backend (`--hvdbt` / `HVDBT=1`)** integrating [VirtualIntelMacOnAppleSilicon](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon/tree/aero-svga3d) (Apple Silicon HVF + EL1 bare-metal Monitor + x86-64→ARM64 DBT) for near-native x86-64 guest CPU performance (7-Zip ~110K MIPS, Geekbench 7 multi-core 11,768, Windows 7 WinSAT CPU 7.9 / Aero 6.0).
+- **Optional High-Performance HVDBT QEMU backend (`--hvdbt` / `HVDBT=1`)** tracking the [`aero-svga3d` branch of VirtualIntelMacOnAppleSilicon](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon/tree/aero-svga3d) (`HVDBT_REF=aero-svga3d`, Apple Silicon HVF + EL1 bare-metal Monitor + x86-64→ARM64 DBT) for near-native x86-64 guest CPU performance (7-Zip ~120K MIPS, Geekbench 7 AVX2 SC 1,723 / MC 13,413, Windows 7 WinSAT CPU 7.9 / Aero 6.0).
 - **Multi-core guests** (multi-threaded TCG, or HVDBT): one virtual CPU per performance core. Windows Experience Index 5.9 on an M4 Pro under TCG (processor 6.3, memory 7.9, disk 7.9), and up to 7.9 CPU under HVDBT.
 
 ## What doesn't, yet
