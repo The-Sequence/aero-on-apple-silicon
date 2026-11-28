@@ -1,0 +1,385 @@
+diff --git a/include/ui/sdl2.h b/include/ui/sdl2.h
+--- a/include/ui/sdl2.h
++++ b/include/ui/sdl2.h
+@@ -104,3 +104,4 @@
+ /* sdl2-clipboard.c */
+ void sdl2_clipboard_init(void);
+ void sdl2_clipboard_handle_update(void);
++void sdl2_clipboard_poll(bool force);
+diff --git a/ui/sdl2-clipboard.c b/ui/sdl2-clipboard.c
+--- a/ui/sdl2-clipboard.c
++++ b/ui/sdl2-clipboard.c
+@@ -12,6 +12,7 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/main-loop.h"
++#include "qemu/timer.h"
+ #include "ui/console.h"
+ #include "ui/clipboard.h"
+ #include "ui/sdl2.h"
+@@ -19,6 +20,8 @@
+ static QemuClipboardInfo *sdl2_cbinfo;      /* what the host currently offers */
+ static QemuEvent          sdl2_cbevent;
+ static bool               sdl2_cb_ready;
++static char              *sdl2_last_text;   /* echo suppression + macOS poll */
++static int64_t            sdl2_last_poll_ms;
+ 
+ static void sdl2_clipboard_notify(Notifier *notifier, void *data);
+ static void sdl2_clipboard_request(QemuClipboardInfo *info,
+@@ -63,6 +66,11 @@
+             g_autofree char *text =
+                 g_strndup(info->types[QEMU_CLIPBOARD_TYPE_TEXT].data,
+                           info->types[QEMU_CLIPBOARD_TYPE_TEXT].size);
++            /* Record before SDL_SetClipboardText so the synthetic
++             * SDL_CLIPBOARDUPDATE emitted by sdl2-compat/SDL3 on macOS does
++             * not bounce ownership back to the host. */
++            g_free(sdl2_last_text);
++            sdl2_last_text = g_strdup(text);
+             SDL_SetClipboardText(text);
+         }
+         break;
+@@ -98,23 +106,56 @@
+ }
+ 
+ /*
+- * Called from the SDL event loop on SDL_CLIPBOARDUPDATE: the host clipboard
+- * changed, so advertise text availability to the guest. The data itself is
+- * fetched lazily via sdl2_clipboard_request().
++ * Called from the SDL event loop on SDL_CLIPBOARDUPDATE or periodic poll:
++ * if the host clipboard text actually changed, advertise text availability
++ * to the guest. The data itself is fetched lazily via sdl2_clipboard_request().
+  */
+ void sdl2_clipboard_handle_update(void)
+ {
+     QemuClipboardInfo *info;
++    char *text;
+ 
+     if (!sdl2_cb_ready || !SDL_HasClipboardText()) {
+         return;
+     }
++    text = SDL_GetClipboardText();
++    if (text == NULL) {
++        return;
++    }
++    if (!*text || g_strcmp0(text, sdl2_last_text) == 0) {
++        SDL_free(text);
++        return;
++    }
++    g_free(sdl2_last_text);
++    sdl2_last_text = g_strdup(text);
++    SDL_free(text);
++
+     info = qemu_clipboard_info_new(&sdl2_cbpeer,
+                                    QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
+     info->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
+     qemu_clipboard_info_unref(sdl2_cbinfo);
+     sdl2_cbinfo = info;
+     qemu_clipboard_update(info);
++}
++
++/*
++ * macOS NSPasteboard has no push notification for external clipboard changes
++ * (e.g. pbcopy or Cmd+C in another app), and sdl2-compat does not emit
++ * SDL_CLIPBOARDUPDATE for them. Poll periodically and on window focus gain.
++ */
++void sdl2_clipboard_poll(bool force)
++{
++    int64_t now;
++
++    if (!sdl2_cb_ready) {
++        return;
++    }
++    now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    if (!force && now - sdl2_last_poll_ms < 250) {
++        return;
++    }
++    sdl2_last_poll_ms = now;
++    sdl2_clipboard_handle_update();
+ }
+ 
+ void sdl2_clipboard_init(void)
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -231,7 +231,7 @@
+         SDL_SetRelativeMouseMode(SDL_FALSE);
+     }
+ 
+-    if (guest_cursor &&
++    if (guest_cursor && guest_sprite &&
+         (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled)) {
+         SDL_SetCursor(guest_sprite);
+     } else {
+@@ -239,6 +239,44 @@
+     }
+ 
+     SDL_ShowCursor(SDL_ENABLE);
++}
++
++static void sdl_event_coord_space(struct sdl2_console *scon, int *w, int *h)
++{
++    int lw = 0, lh = 0;
++
++    if (!scon->opengl && scon->real_renderer) {
++        SDL_RenderGetLogicalSize(scon->real_renderer, &lw, &lh);
++    }
++    if (lw > 0 && lh > 0) {
++        *w = lw;
++        *h = lh;
++    } else if (scon->real_window) {
++        SDL_GetWindowSize(scon->real_window, w, h);
++    } else {
++        *w = 0;
++        *h = 0;
++    }
++}
++
++static void sdl_warp_mouse_guest(struct sdl2_console *scon, int x, int y)
++{
++    int lw = 0, lh = 0;
++
++    if (!scon->real_window) {
++        return;
++    }
++    if (!scon->opengl && scon->real_renderer) {
++        SDL_RenderGetLogicalSize(scon->real_renderer, &lw, &lh);
++        if (lw > 0 && lh > 0) {
++            int wx = x, wy = y;
++            SDL_RenderLogicalToWindow(scon->real_renderer,
++                                      (float)x, (float)y, &wx, &wy);
++            SDL_WarpMouseInWindow(scon->real_window, wx, wy);
++            return;
++        }
++    }
++    SDL_WarpMouseInWindow(scon->real_window, x, y);
+ }
+ 
+ static void sdl_grab_start(struct sdl2_console *scon)
+@@ -257,9 +295,11 @@
+         return;
+     }
+     if (guest_cursor) {
+-        SDL_SetCursor(guest_sprite);
++        if (guest_sprite) {
++            SDL_SetCursor(guest_sprite);
++        }
+         if (!qemu_input_is_absolute(scon->dcl.con) && !absolute_enabled) {
+-            SDL_WarpMouseInWindow(scon->real_window, guest_x, guest_y);
++            sdl_warp_mouse_guest(scon, guest_x, guest_y);
+         }
+     } else {
+         sdl_hide_cursor(scon);
+@@ -282,6 +322,19 @@
+     int mouse_x, mouse_y;
+     int scr_w, scr_h;
+     SDL_GetMouseState(&mouse_x, &mouse_y);
++    if (!scon->opengl && scon->real_renderer) {
++        int lw = 0, lh = 0;
++        SDL_RenderGetLogicalSize(scon->real_renderer, &lw, &lh);
++        if (lw > 0 && lh > 0) {
++            float lx = 0, ly = 0;
++            SDL_RenderWindowToLogical(scon->real_renderer,
++                                      mouse_x, mouse_y, &lx, &ly);
++            if (lx > 0 && lx < lw - 1 && ly > 0 && ly < lh - 1) {
++                sdl_grab_start(scon);
++            }
++            return;
++        }
++    }
+     SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+     if (mouse_x > 0 && mouse_x < scr_w - 1 &&
+         mouse_y > 0 && mouse_y < scr_h - 1) {
+@@ -317,16 +370,17 @@
+     };
+     static uint32_t prev_state;
+ 
+-    if (prev_state != state) {
+-        qemu_input_update_buttons(scon->dcl.con, bmap, prev_state, state);
+-        prev_state = state;
++    if (!scon->surface) {
++        return;
+     }
+ 
+     if (qemu_input_is_absolute(scon->dcl.con)) {
+-        qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_X,
+-                             x, 0, surface_width(scon->surface));
+-        qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_Y,
+-                             y, 0, surface_height(scon->surface));
++        int max_x = MAX(surface_width(scon->surface) - 1, 1);
++        int max_y = MAX(surface_height(scon->surface) - 1, 1);
++        int abs_x = CLAMP(x, 0, max_x);
++        int abs_y = CLAMP(y, 0, max_y);
++        qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_X, abs_x, 0, max_x);
++        qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_Y, abs_y, 0, max_y);
+     } else {
+         if (guest_cursor) {
+             x -= guest_x;
+@@ -339,6 +393,12 @@
+         qemu_input_queue_rel(scon->dcl.con, INPUT_AXIS_X, dx);
+         qemu_input_queue_rel(scon->dcl.con, INPUT_AXIS_Y, dy);
+     }
++
++    if (prev_state != state) {
++        qemu_input_update_buttons(scon->dcl.con, bmap, prev_state, state);
++        prev_state = state;
++    }
++
+     qemu_input_event_sync();
+ }
+ 
+@@ -498,19 +558,21 @@
+     }
+ 
+     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
+-        int scr_w, scr_h;
+-        SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+-        max_x = scr_w - 1;
+-        max_y = scr_h - 1;
+-        if (gui_grab && !gui_fullscreen
+-            && (ev->motion.x == 0 || ev->motion.y == 0 ||
+-                ev->motion.x == max_x || ev->motion.y == max_y)) {
+-            sdl_grab_end(scon);
+-        }
+-        if (!gui_grab &&
+-            (ev->motion.x > 0 && ev->motion.x < max_x &&
+-             ev->motion.y > 0 && ev->motion.y < max_y)) {
+-            sdl_grab_start(scon);
++        int ev_w, ev_h;
++        sdl_event_coord_space(scon, &ev_w, &ev_h);
++        if (ev_w > 0 && ev_h > 0) {
++            max_x = ev_w - 1;
++            max_y = ev_h - 1;
++            if (gui_grab && !gui_fullscreen
++                && (ev->motion.x <= 0 || ev->motion.y <= 0 ||
++                    ev->motion.x >= max_x || ev->motion.y >= max_y)) {
++                sdl_grab_end(scon);
++            }
++            if (!gui_grab &&
++                (ev->motion.x > 0 && ev->motion.x < max_x &&
++                 ev->motion.y > 0 && ev->motion.y < max_y)) {
++                sdl_grab_start(scon);
++            }
+         }
+     }
+     if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
+@@ -597,6 +659,7 @@
+         sdl2_redraw(scon);
+         break;
+     case SDL_WINDOWEVENT_FOCUS_GAINED:
++        sdl2_clipboard_poll(true);
+         /* fall through */
+     case SDL_WINDOWEVENT_ENTER:
+         if (!gui_grab && (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled)) {
+@@ -703,6 +766,8 @@
+         }
+     }
+ 
++    sdl2_clipboard_poll(false);
++
+     if (idle) {
+         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
+             scon->idle_counter++;
+@@ -730,9 +795,11 @@
+             sdl_show_cursor(scon);
+         }
+         if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
+-            SDL_SetCursor(guest_sprite);
++            if (guest_sprite) {
++                SDL_SetCursor(guest_sprite);
++            }
+             if (!qemu_input_is_absolute(scon->dcl.con) && !absolute_enabled) {
+-                SDL_WarpMouseInWindow(scon->real_window, x, y);
++                sdl_warp_mouse_guest(scon, x, y);
+             }
+         }
+     } else if (gui_grab) {
+@@ -745,13 +812,20 @@
+ static void sdl_mouse_define(DisplayChangeListener *dcl,
+                              QEMUCursor *c)
+ {
++    int hot_x, hot_y;
+ 
+     if (guest_sprite) {
+         SDL_FreeCursor(guest_sprite);
++        guest_sprite = NULL;
+     }
+ 
+     if (guest_sprite_surface) {
+         SDL_FreeSurface(guest_sprite_surface);
++        guest_sprite_surface = NULL;
++    }
++
++    if (!c || c->width <= 0 || c->height <= 0) {
++        return;
+     }
+ 
+     guest_sprite_surface =
+@@ -762,8 +836,11 @@
+         fprintf(stderr, "Failed to make rgb surface from %p\n", c);
+         return;
+     }
+-    guest_sprite = SDL_CreateColorCursor(guest_sprite_surface,
+-                                         c->hot_x, c->hot_y);
++    hot_x = CLAMP(c->hot_x, 0, c->width - 1);
++    hot_y = CLAMP(c->hot_y, 0, c->height - 1);
++    guest_sprite = SDL_CreateColorCursor(guest_sprite_surface, hot_x, hot_y);
++    SDL_FreeSurface(guest_sprite_surface);
++    guest_sprite_surface = NULL;
+     if (!guest_sprite) {
+         fprintf(stderr, "Failed to make color cursor from %p\n", c);
+         return;
+diff --git a/hw/display/vmware_vga.c b/hw/display/vmware_vga.c
+--- a/hw/display/vmware_vga.c
++++ b/hw/display/vmware_vga.c
+@@ -1813,7 +1813,8 @@
+ 
+ static inline void vmsvga_cursor_select(struct vmsvga_state_s *s,
+                                         uint32_t id);
+-static inline void vmsvga_cursor_select_current(struct vmsvga_state_s *s);
++static inline QEMUCursor *vmsvga_cursor_select_current(
++    struct vmsvga_state_s *s);
+ 
+ static inline bool vmsvga_cursor_frontend_visible(struct vmsvga_state_s *s)
+ {
+@@ -1853,9 +1854,15 @@
+         return;
+     }
+ 
+-    vmsvga_cursor_select_current(s);
+-    vmvga_console_mouse_set(s->vga.con, s->active_cursor_x,
+-                            s->active_cursor_y, SVGA_CURSOR_ON_SHOW);
++    {
++        QEMUCursor *qc = vmsvga_cursor_select_current(s);
++        int mouse_x = (int)s->active_cursor_x - (qc != NULL ? qc->hot_x : 0);
++        int mouse_y = (int)s->active_cursor_y - (qc != NULL ? qc->hot_y : 0);
++        /* VMware SVGA CURSOR_X/Y stores the cursor hotspot coordinate, whereas
++         * QEMU's dpy_mouse_set contract expects the cursor image top-left. */
++        vmvga_console_mouse_set(s->vga.con, mouse_x, mouse_y,
++                                SVGA_CURSOR_ON_SHOW);
++    }
+     s->cursor_dirty = false;
+ }
+ 
+@@ -4634,12 +4641,12 @@
+     }
+ }
+ 
+-static inline void vmsvga_cursor_select_current(struct vmsvga_state_s *s)
++static inline QEMUCursor *vmsvga_cursor_select_current(struct vmsvga_state_s *s)
+ {
+     QEMUCursor *qc;
+ 
+     if (!vmsvga_cursor_frontend_visible(s)) {
+-        return;
++        return NULL;
+     }
+ 
+     qc = s->mob_cursor_active ? s->mob_cursor_cache
+@@ -4647,6 +4654,7 @@
+     if (qc != NULL) {
+         vmvga_console_set_cursor(s->vga.con, qc);
+     }
++    return qc;
+ }
+ 
+ static inline void vmsvga_cursor_commit_indexed(struct vmsvga_state_s *s)
