@@ -1,0 +1,355 @@
+diff --git a/include/ui/sdl2.h b/include/ui/sdl2.h
+--- a/include/ui/sdl2.h
++++ b/include/ui/sdl2.h
+@@ -41,6 +41,7 @@
+     int hidden;
+     int opengl;
+     int updates;
++    bool in_refresh;
+     int idle_counter;
+     int ignore_hotkeys;
+     bool gui_keysym;
+diff --git a/ui/sdl2-2d.c b/ui/sdl2-2d.c
+--- a/ui/sdl2-2d.c
++++ b/ui/sdl2-2d.c
+@@ -61,6 +61,19 @@
+     }
+ }
+ 
++static void sdl2_2d_present(struct sdl2_console *scon)
++{
++    scon->updates = 0;
++    if (!scon->texture || !scon->real_renderer || !scon->surface) {
++        return;
++    }
++
++    sdl2_2d_pick_scale_mode(scon);
++    SDL_RenderClear(scon->real_renderer);
++    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
++    SDL_RenderPresent(scon->real_renderer);
++}
++
+ void sdl2_2d_update(DisplayChangeListener *dcl,
+                     int x, int y, int w, int h)
+ {
+@@ -70,7 +83,7 @@
+     size_t surface_data_offset;
+     assert(!scon->opengl);
+ 
+-    if (!scon->texture) {
++    if (!scon->texture || !surf || w <= 0 || h <= 0) {
+         return;
+     }
+ 
+@@ -84,10 +97,7 @@
+     SDL_UpdateTexture(scon->texture, &rect,
+                       surface_data(surf) + surface_data_offset,
+                       surface_stride(surf));
+-    sdl2_2d_pick_scale_mode(scon);
+-    SDL_RenderClear(scon->real_renderer);
+-    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
+-    SDL_RenderPresent(scon->real_renderer);
++    scon->updates++;
+ }
+ 
+ void sdl2_2d_switch(DisplayChangeListener *dcl,
+@@ -100,6 +110,7 @@
+     assert(!scon->opengl);
+ 
+     scon->surface = new_surface;
++    scon->updates = 0;
+ 
+     if (scon->texture) {
+         SDL_DestroyTexture(scon->texture);
+@@ -164,7 +175,12 @@
+     struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+ 
+     assert(!scon->opengl);
+-    graphic_hw_update(dcl->con);
++    scon->in_refresh = true;
++    qemu_console_hw_update(dcl->con);
++    scon->in_refresh = false;
++    if (scon->updates) {
++        sdl2_2d_present(scon);
++    }
+     sdl2_poll_events(scon);
+ }
+ 
+@@ -178,6 +194,9 @@
+     sdl2_2d_update(&scon->dcl, 0, 0,
+                    surface_width(scon->surface),
+                    surface_height(scon->surface));
++    if (!scon->in_refresh && scon->updates) {
++        sdl2_2d_present(scon);
++    }
+ }
+ 
+ bool sdl2_2d_check_format(DisplayChangeListener *dcl,
+diff --git a/hw/display/vmware_vga.c b/hw/display/vmware_vga.c
+--- a/hw/display/vmware_vga.c
++++ b/hw/display/vmware_vga.c
+@@ -2062,7 +2062,29 @@
+     }
+ 
+     if (s->damage_count == VMSVGA_DAMAGE_RECTS) {
+-        vmsvga_damage_flush(s);
++        uint32_t left = rect.x;
++        uint32_t top = rect.y;
++        uint64_t right = (uint64_t)rect.x + rect.w;
++        uint64_t bottom = (uint64_t)rect.y + rect.h;
++
++        /*
++         * Collapse overflow into a single bounding rectangle instead of
++         * flushing 256 small rectangles mid-scan into the display backend.
++         */
++        for (i = 0; i < s->damage_count; i++) {
++            const struct vmsvga_damage_rect_s *old = &s->damage[i];
++            left = MIN(left, old->x);
++            top = MIN(top, old->y);
++            right = MAX(right, (uint64_t)old->x + old->w);
++            bottom = MAX(bottom, (uint64_t)old->y + old->h);
++        }
++
++        s->damage[0].x = left;
++        s->damage[0].y = top;
++        s->damage[0].w = (uint32_t)(right - left);
++        s->damage[0].h = (uint32_t)(bottom - top);
++        s->damage_count = 1;
++        return;
+     }
+ 
+     s->damage[s->damage_count++] = rect;
+@@ -8384,39 +8406,143 @@
+     return true;
+ }
+ 
+-static inline void vmsvga_add_uncovered_dirty_span(
++static inline void vmsvga_add_uncovered_dirty_rect(
+     struct vmsvga_state_s *s,
+     const struct vmsvga_damage_rect_s *explicit_damage,
+-    uint32_t explicit_count, uint32_t x, uint32_t y, uint32_t w)
+-{
+-    uint64_t left = x;
+-    uint64_t right = (uint64_t)x + w;
+-
+-    while (left < right) {
+-        uint64_t covered_end = left;
+-        uint64_t next_covered = right;
++    uint32_t explicit_count, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
++{
++    uint64_t cur_y = y;
++    uint64_t y_end = (uint64_t)y + h;
++
++    if (w == 0 || h == 0) {
++        return;
++    }
++
++    if (explicit_count == 0) {
++        vmsvga_damage_add_dirty(s, x, y, w, h);
++        return;
++    }
++
++    while (cur_y < y_end) {
++        uint64_t next_y = y_end;
++        uint64_t left = x;
++        uint64_t right = (uint64_t)x + w;
+         uint32_t i;
++
+         for (i = 0; i < explicit_count; i++) {
+             const struct vmsvga_damage_rect_s *rect = &explicit_damage[i];
++            uint64_t rect_top = rect->y;
++            uint64_t rect_bottom = (uint64_t)rect->y + rect->h;
+             uint64_t rect_right = (uint64_t)rect->x + rect->w;
+-            uint64_t rect_bottom = (uint64_t)rect->y + rect->h;
+-            if ((uint64_t)y < rect->y || (uint64_t)y >= rect_bottom ||
+-                rect_right <= left || (uint64_t)rect->x >= right) {
++            if (rect_right <= left || (uint64_t)rect->x >= right) {
+                 continue;
+             }
+-            if ((uint64_t)rect->x <= left) {
+-                covered_end = MAX(covered_end, MIN(rect_right, right));
+-            } else {
+-                next_covered = MIN(next_covered, (uint64_t)rect->x);
++            if (rect_top > cur_y && rect_top < next_y) {
++                next_y = rect_top;
+             }
+-        }
+-        if (covered_end > left) {
+-            left = covered_end;
+-            continue;
+-        }
+-        vmsvga_damage_add_dirty(s, (uint32_t)left, y,
+-                                (uint32_t)(next_covered - left), 1);
+-        left = next_covered;
++            if (rect_bottom > cur_y && rect_bottom < next_y) {
++                next_y = rect_bottom;
++            }
++        }
++
++        while (left < right) {
++            uint64_t covered_end = left;
++            uint64_t next_covered = right;
++            for (i = 0; i < explicit_count; i++) {
++                const struct vmsvga_damage_rect_s *rect = &explicit_damage[i];
++                uint64_t rect_right = (uint64_t)rect->x + rect->w;
++                uint64_t rect_bottom = (uint64_t)rect->y + rect->h;
++                if (cur_y < rect->y || cur_y >= rect_bottom ||
++                    rect_right <= left || (uint64_t)rect->x >= right) {
++                    continue;
++                }
++                if ((uint64_t)rect->x <= left) {
++                    covered_end = MAX(covered_end, MIN(rect_right, right));
++                } else {
++                    next_covered = MIN(next_covered, (uint64_t)rect->x);
++                }
++            }
++            if (covered_end > left) {
++                left = covered_end;
++                continue;
++            }
++            vmsvga_damage_add_dirty(s, (uint32_t)left, (uint32_t)cur_y,
++                                    (uint32_t)(next_covered - left),
++                                    (uint32_t)(next_y - cur_y));
++            left = next_covered;
++        }
++
++        cur_y = next_y;
++    }
++}
++
++static inline void vmsvga_emit_dirty_vram_run(
++    struct vmsvga_state_s *s,
++    const struct vmsvga_damage_rect_s *explicit_damage,
++    uint32_t explicit_count, hwaddr visible_offset, uint32_t stride,
++    uint32_t row_bytes, uint32_t bypp, hwaddr run_start, hwaddr run_end)
++{
++    uint32_t width = vmsvga_active_width(s);
++    uint32_t first_y;
++    uint32_t last_y;
++    hwaddr first_row_addr;
++    hwaddr last_row_addr;
++    uint32_t full_y_start;
++    uint32_t full_y_end;
++
++    if (run_start >= run_end) {
++        return;
++    }
++
++    first_y = (run_start - visible_offset) / stride;
++    last_y = (run_end - 1 - visible_offset) / stride;
++    first_row_addr = visible_offset + (hwaddr)first_y * stride;
++
++    if (first_y == last_y) {
++        hwaddr start = MAX(run_start, first_row_addr);
++        hwaddr end = MIN(run_end, first_row_addr + row_bytes);
++        if (start < end) {
++            uint32_t x = (start - first_row_addr) / bypp;
++            uint32_t end_x =
++                MIN(((end - first_row_addr) + bypp - 1) / bypp, width);
++            vmsvga_add_uncovered_dirty_rect(s, explicit_damage, explicit_count,
++                                            x, first_y, end_x - x, 1);
++        }
++        return;
++    }
++
++    full_y_start = first_y;
++    if (run_start > first_row_addr) {
++        if (run_start < first_row_addr + row_bytes) {
++            uint32_t x = (run_start - first_row_addr) / bypp;
++            if (x < width) {
++                vmsvga_add_uncovered_dirty_rect(
++                    s, explicit_damage, explicit_count, x, first_y,
++                    width - x, 1);
++            }
++        }
++        full_y_start = first_y + 1;
++    }
++
++    last_row_addr = visible_offset + (hwaddr)last_y * stride;
++    full_y_end = last_y + 1;
++    if (run_end < last_row_addr + row_bytes) {
++        full_y_end = last_y;
++    }
++
++    if (full_y_start < full_y_end) {
++        vmsvga_add_uncovered_dirty_rect(s, explicit_damage, explicit_count, 0,
++                                        full_y_start, width,
++                                        full_y_end - full_y_start);
++    }
++
++    if (full_y_end == last_y && run_end > last_row_addr) {
++        uint32_t end_x =
++            MIN(((run_end - last_row_addr) + bypp - 1) / bypp, width);
++        if (end_x > 0) {
++            vmsvga_add_uncovered_dirty_rect(s, explicit_damage, explicit_count,
++                                            0, last_y, end_x, 1);
++        }
+     }
+ }
+ 
+@@ -8545,6 +8671,10 @@
+     if (!s->invalidated &&
+         memory_region_snapshot_get_dirty(&s->vga.vram, snap, visible_offset,
+                                          visible_size)) {
++        bool dirty_run_open = false;
++        hwaddr dirty_run_start = 0;
++        hwaddr dirty_run_end = 0;
++
+         block_size = (hwaddr)TARGET_PAGE_SIZE * VMSVGA_DIRTY_BLOCK_PAGES;
+         for (block_addr = visible_offset; block_addr < visible_end;
+              block_addr += block_size) {
+@@ -8557,9 +8687,6 @@
+                  page_addr += TARGET_PAGE_SIZE) {
+                 hwaddr page_end =
+                     MIN(page_addr + (hwaddr)TARGET_PAGE_SIZE, block_end);
+-                uint32_t first_y;
+-                uint32_t last_y;
+-                uint32_t y;
+                 if (!memory_region_snapshot_get_dirty(&s->vga.vram, snap, page_addr,
+                                                       page_end - page_addr)) {
+                     continue;
+@@ -8593,28 +8720,24 @@
+                     }
+                     trace_range_end = page_end;
+                 }
+-                first_y = (page_addr - visible_offset) / stride;
+-                last_y = (page_end - 1 - visible_offset) / stride;
+-                for (y = first_y; y <= last_y; y++) {
+-                    hwaddr row_addr = visible_offset + (hwaddr)y * stride;
+-                    hwaddr start = MAX(page_addr, row_addr);
+-                    hwaddr end = MIN(page_end, row_addr + row_bytes);
+-                    uint32_t byte_x;
+-                    uint32_t byte_end;
+-                    uint32_t x;
+-                    uint32_t end_x;
+-                    if (start >= end) {
+-                        continue;
+-                    }
+-                    byte_x = start - row_addr;
+-                    byte_end = end - row_addr;
+-                    x = byte_x / bypp;
+-                    end_x = MIN((byte_end + bypp - 1) / bypp,
+-                                vmsvga_active_width(s));
+-                    vmsvga_add_uncovered_dirty_span(
+-                        s, explicit_damage, explicit_count, x, y, end_x - x);
++                if (dirty_run_open && page_addr != dirty_run_end) {
++                    vmsvga_emit_dirty_vram_run(
++                        s, explicit_damage, explicit_count, visible_offset,
++                        stride, row_bytes, bypp, dirty_run_start,
++                        dirty_run_end);
++                    dirty_run_open = false;
+                 }
++                if (!dirty_run_open) {
++                    dirty_run_start = page_addr;
++                    dirty_run_open = true;
++                }
++                dirty_run_end = page_end;
+             }
++        }
++        if (dirty_run_open) {
++            vmsvga_emit_dirty_vram_run(s, explicit_damage, explicit_count,
++                                       visible_offset, stride, row_bytes, bypp,
++                                       dirty_run_start, dirty_run_end);
+         }
+     }
+ 
