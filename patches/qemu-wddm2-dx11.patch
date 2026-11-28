@@ -1,0 +1,305 @@
+diff --git a/hw/display/include/svga_reg.h b/hw/display/include/svga_reg.h
+--- a/hw/display/include/svga_reg.h
++++ b/hw/display/include/svga_reg.h
+@@ -426,7 +426,8 @@
+ typedef enum {
+    SVGA_CB_CONTEXT_DEVICE = 0x3f,
+    SVGA_CB_CONTEXT_0      = 0x0,
+-   SVGA_CB_CONTEXT_MAX    = 0x1,
++   SVGA_CB_CONTEXT_1      = 0x1,
++   SVGA_CB_CONTEXT_MAX    = 0x2,
+ } SVGACBContext;
+ 
+ 
+diff --git a/hw/display/vmware_vga.c b/hw/display/vmware_vga.c
+--- a/hw/display/vmware_vga.c
++++ b/hw/display/vmware_vga.c
+@@ -591,6 +591,7 @@
+     struct vmsvga_command_buffer_work_s *cb_queue_head;
+     struct vmsvga_command_buffer_work_s *cb_queue_tail;
+     uint32_t cb_queue_count;
++    uint32_t cb_queue_context_count[SVGA_CB_CONTEXT_MAX];
+     uint32_t cb_queue_depth_max;
+     uint64_t cb_queue_sequence;
+     uint64_t cb_queue_submitted;
+@@ -708,8 +709,12 @@
+     struct vmsvga3d_dxvk_s *dxvk;
+     bool debug;
+     bool enable_3d;
++    OnOffAuto gbobjects_prop;
++    bool enable_gbobjects;
+     char *vgpu;
+     enum vmsvga_vgpu_generation_e vgpu_generation;
++    uint32_t gop_max_xres;
++    uint32_t gop_max_yres;
+     /* Guest-visible renderer capabilities are latched during realization. */
+     bool svga3d_capable;
+     bool svga3d_dx_capable;
+@@ -798,13 +803,15 @@
+ static inline bool vmsvga_command_buffers_capable(
+     const struct vmsvga_state_s *s)
+ {
+-    return s != NULL && (!s->svga3d_capable || s->svga3d_dx_capable);
++    return s != NULL &&
++           (!s->svga3d_capable || s->svga3d_dx_capable || s->enable_gbobjects);
+ }
+ 
+ static inline bool vmsvga_guest_backed_objects_capable(
+     const struct vmsvga_state_s *s)
+ {
+-    return s != NULL && (!s->svga3d_capable || s->svga3d_dx_capable);
++    return s != NULL &&
++           (!s->svga3d_capable || s->svga3d_dx_capable || s->enable_gbobjects);
+ }
+ 
+ struct pci_vmsvga_state_s {
+@@ -8745,15 +8752,25 @@
+     if (s->svga3d_dx_capable) {
+         caps |= SVGA_CAP_COMMAND_BUFFERS | SVGA_CAP_CMD_BUFFERS_2 |
+                 SVGA_CAP_GBOBJECTS | SVGA_CAP_DX;
+-    } else if (!s->svga3d_capable) {
+-        /* Pure 2D supports the guest-backed resource model and modern
+-         * command-buffer transports, but deliberately keeps DX disabled. */
++        if (s->vgpu_generation == VMSVGA_VGPU_11) {
++            /* WDDM 2.0 (vm3dmp.sys 9.17.x / Tools 13.x) requires
++             * SVGA_CAP_HP_CMD_QUEUE to advertise FlipCaps.FlipOnVSyncMmIo,
++             * DirectFlip, and QuerySegment4 aperture flags; without it
++             * dxgkrnl rejects WDDM 2.0 with STATUS_INVALID_PARAMETER. */
++            caps |= SVGA_CAP_HP_CMD_QUEUE;
++        } else {
++            caps &= ~SVGA_CAP_HP_CMD_QUEUE;
++        }
++    } else if (vmsvga_guest_backed_objects_capable(s)) {
++        /* Pure 2D or GBObjects-enabled D3D9 advertises guest-backed resources
++         * and command buffers (enabling WDDM 1.3 on Win11 24H2/25H2+) while
++         * keeping SVGA_CAP_DX disabled when no D3D11 host renderer is active. */
+         caps |= SVGA_CAP_COMMAND_BUFFERS | SVGA_CAP_CMD_BUFFERS_2 |
+                 SVGA_CAP_GBOBJECTS;
+-        caps &= ~SVGA_CAP_DX;
++        caps &= ~(SVGA_CAP_DX | SVGA_CAP_HP_CMD_QUEUE);
+     } else {
+         caps &= ~(SVGA_CAP_COMMAND_BUFFERS | SVGA_CAP_CMD_BUFFERS_2 |
+-                  SVGA_CAP_GBOBJECTS | SVGA_CAP_DX);
++                  SVGA_CAP_GBOBJECTS | SVGA_CAP_DX | SVGA_CAP_HP_CMD_QUEUE);
+     }
+     if (vmsvga_guest_backed_objects_capable(s)) {
+         caps |= SVGA_CAP_CAP2_REGISTER;
+@@ -9661,7 +9678,10 @@
+                          : SVGA_CAP2_NONE);
+         if (s->svga3d_dx_capable &&
+             s->vgpu_generation == VMSVGA_VGPU_11) {
+-            ret |= SVGA_CAP2_DX3;
++            /* VMware WDDM miniport (vm3dmp.sys 9.17.x) gates WDDM 1.2/1.3/2.0
++             * (and therefore D3D11 UMD DDI + FL 11_0) on SVGA_CAP2_DX3 +
++             * MAX_FORCED_SAMPLE_COUNT>=1 + SVGA_CAP2_VIDEO_BLT. */
++            ret |= SVGA_CAP2_DX3 | SVGA_CAP2_VIDEO_BLT;
+         }
+ #endif
+         /* The renderer-independent 3D handler and the pure-2D GB handler both
+@@ -10822,6 +10842,7 @@
+     s->sync = 0;
+     s->irq_mask = 0;
+     s->irq_status = 0;
++    memset(s->cb_queue_context_count, 0, sizeof(s->cb_queue_context_count));
+     s->cb_queue_depth_max = 0;
+     s->cb_queue_sequence = 0;
+     s->cb_queue_submitted = 0;
+@@ -11881,6 +11902,14 @@
+ 
+     s->fifo = (uint32_t *)memory_region_get_ram_ptr(&s->fifo_ram);
+     vga_common_init(&s->vga, OBJECT(dev), &error_fatal);
++    if (s->gop_max_xres > 0 && s->gop_max_yres > 0) {
++        uint64_t gop_bytes =
++            (uint64_t)s->gop_max_xres * s->gop_max_yres * 4ULL;
++        uint64_t aligned = ROUND_UP(gop_bytes, 64 * KiB);
++        if (aligned < s->vga.vram_size) {
++            s->vga.vbe_report_size = (uint32_t)aligned;
++        }
++    }
+     vga_init(&s->vga, OBJECT(dev), address_space, io, true);
+     /* vga_common_init() enables DIRTY_MEMORY_VGA logging. */
+     s->dirty_log_enabled = true;
+@@ -11934,6 +11963,7 @@
+     s->cb_queue_head = NULL;
+     s->cb_queue_tail = NULL;
+     s->cb_queue_count = 0;
++    memset(s->cb_queue_context_count, 0, sizeof(s->cb_queue_context_count));
+     s->cb_queue_depth_max = 0;
+     s->cb_queue_sequence = 0;
+     s->cb_queue_submitted = 0;
+@@ -12064,6 +12094,14 @@
+         return false;
+     }
+ 
++    if (s->gbobjects_prop == ON_OFF_AUTO_ON) {
++        s->enable_gbobjects = true;
++    } else if (s->gbobjects_prop == ON_OFF_AUTO_OFF) {
++        s->enable_gbobjects = false;
++    } else {
++        s->enable_gbobjects = (s->vgpu_generation != VMSVGA_VGPU_9);
++    }
++
+     return true;
+ }
+ 
+@@ -12193,7 +12231,13 @@
+                        chip.debug, false),
+       DEFINE_PROP_BOOL("3d", struct pci_vmsvga_state_s,
+                        chip.enable_3d, true),
++      DEFINE_PROP_ON_OFF_AUTO("gbobjects", struct pci_vmsvga_state_s,
++                              chip.gbobjects_prop, ON_OFF_AUTO_AUTO),
+       DEFINE_PROP_STRING("vgpu", struct pci_vmsvga_state_s, chip.vgpu),
++      DEFINE_PROP_UINT32("xres", struct pci_vmsvga_state_s,
++                         chip.gop_max_xres, 1920),
++      DEFINE_PROP_UINT32("yres", struct pci_vmsvga_state_s,
++                         chip.gop_max_yres, 1080),
+       VMVGA_PROPERTY_END
+ };
+ 
+diff --git a/hw/display/vmware_vga_3d.c b/hw/display/vmware_vga_3d.c
+--- a/hw/display/vmware_vga_3d.c
++++ b/hw/display/vmware_vga_3d.c
+@@ -2998,6 +2998,11 @@
+         vmsvga3d_renderer_surface_renderer_set(s, s->dxvk, false);
+         s->svga3d_capable = true;
+         s->svga3d_dx_capable = vmsvga3d_dxvk_d3d11_ready(s->dxvk);
++        fprintf(stderr,
++                "VMVGA: SVGA3D initialized (DXVK D3D9 ready, D3D11=%s, vgpu=%s, gbobjects=%s)\n",
++                s->svga3d_dx_capable ? "ready" : "off",
++                s->vgpu != NULL ? s->vgpu : "auto",
++                vmsvga_guest_backed_objects_capable(s) ? "on" : "off");
+     } else {
+         VMSVGA3DDxvk *diagnostic_dxvk = NULL;
+         Error *diagnostic_err = NULL;
+@@ -11695,7 +11700,10 @@
+ 
+     work->next = NULL;
+     assert(s->cb_queue_count != 0);
++    assert(work->context < SVGA_CB_CONTEXT_MAX);
++    assert(s->cb_queue_context_count[work->context] != 0);
+     s->cb_queue_count--;
++    s->cb_queue_context_count[work->context]--;
+     return work;
+ }
+ 
+@@ -11706,7 +11714,7 @@
+     struct vmsvga_command_buffer_work_s *work;
+ 
+     if (s == NULL || header == NULL || context >= SVGA_CB_CONTEXT_MAX ||
+-        s->cb_queue_count >= SVGA_CB_MAX_QUEUED_PER_CONTEXT) {
++        s->cb_queue_context_count[context] >= SVGA_CB_MAX_QUEUED_PER_CONTEXT) {
+         return false;
+     }
+ 
+@@ -11739,6 +11747,7 @@
+     }
+ 
+     s->cb_queue_count++;
++    s->cb_queue_context_count[context]++;
+     s->cb_queue_depth_max = MAX(s->cb_queue_depth_max, s->cb_queue_count);
+     s->cb_queue_submitted++;
+     s->perf.cb_submitted++;
+@@ -11782,7 +11791,10 @@
+                 *tail = previous;
+             }
+             assert(s->cb_queue_count != 0);
++            assert(work->context < SVGA_CB_CONTEXT_MAX);
++            assert(s->cb_queue_context_count[work->context] != 0);
+             s->cb_queue_count--;
++            s->cb_queue_context_count[work->context]--;
+             vmsvga3d_command_buffer_write_status(
+                 s, work->header_gpa, SVGA_CB_STATUS_PREEMPTED,
+                 0, work->header.offset);
+@@ -11923,7 +11935,7 @@
+     const struct vmsvga_state_s *s)
+ {
+     if (s != NULL &&
+-        (s->svga3d_dx_capable ||
++        (s->svga3d_dx_capable || vmsvga_guest_backed_objects_capable(s) ||
+          (s->vgpu_generation == VMSVGA_VGPU_9 && s->svga3d_capable))) {
+         return SVGA_CB_MAX_SIZE_4MB;
+     }
+@@ -12252,7 +12264,7 @@
+      * without an IRQ.  Device-context commands are synchronous and do not
+      * consume a normal rendering queue slot. */
+     if (context < SVGA_CB_CONTEXT_MAX &&
+-        s->cb_queue_count >= SVGA_CB_MAX_QUEUED_PER_CONTEXT) {
++        s->cb_queue_context_count[context] >= SVGA_CB_MAX_QUEUED_PER_CONTEXT) {
+         s->perf.cb_enqueue_rejects++;
+         status = SVGA_CB_STATUS_QUEUE_FULL;
+         goto out;
+@@ -20358,6 +20370,38 @@
+     }
+ }
+ 
++static uint32_t vmsvga3d_dx_devcap_umd_required_floor(uint32_t index)
++{
++    /*
++     * VMware's WDDM 10/11 user-mode driver (vm3dum64_10.dll) validates a
++     * fixed table of 111 DXFMT capabilities inside ComputeMaxFeatureLevel().
++     * If any single required bit is cleared, it returns feature level 0 and
++     * refuses to register D3D10/D3D11 DDIs at all (forcing fallback to D3D9Ex
++     * / DXGI_ERROR_UNSUPPORTED).  On macOS/MoltenVK, Metal lacks native
++     * support for 96-bit RGB32 textures, R10G10B10A2_UINT vertex buffers, and
++     * 3D YUV volume textures; preserve those exact 7 minimum spec bits from
++     * the canonical table so real D3D10/11 apps and DWM can initialize.
++     */
++    switch (index) {
++    case SVGA3D_DEVCAP_DXFMT_R32G32B32_TYPELESS:
++        return SVGA3D_DXFMT_SUPPORTED | SVGA3D_DXFMT_MIPS |
++               SVGA3D_DXFMT_ARRAY | SVGA3D_DXFMT_VOLUME;
++    case SVGA3D_DEVCAP_DXFMT_R32G32B32_FLOAT:
++    case SVGA3D_DEVCAP_DXFMT_R32G32B32_UINT:
++    case SVGA3D_DEVCAP_DXFMT_R32G32B32_SINT:
++        return SVGA3D_DXFMT_SUPPORTED | SVGA3D_DXFMT_SHADER_SAMPLE |
++               SVGA3D_DXFMT_MIPS | SVGA3D_DXFMT_ARRAY |
++               SVGA3D_DXFMT_VOLUME | SVGA3D_DXFMT_DX_VERTEX_BUFFER;
++    case SVGA3D_DEVCAP_DXFMT_R10G10B10A2_UINT:
++        return SVGA3D_DXFMT_DX_VERTEX_BUFFER;
++    case SVGA3D_DEVCAP_DXFMT_R8G8_B8G8_UNORM:
++    case SVGA3D_DEVCAP_DXFMT_G8R8_G8B8_UNORM:
++        return SVGA3D_DXFMT_VOLUME;
++    default:
++        return 0;
++    }
++}
++
+ static uint32_t vmsvga3d_dx_devcap_canonical_caps(
+     const struct vmsvga_state_s *s, uint32_t index)
+ {
+@@ -20467,8 +20511,10 @@
+         if (dx_format.min_level > max_level) {
+             value = 0;
+         } else {
++            uint32_t canonical = value;
+             value = vmsvga3d_dxvk_d3d11_qualify_format_caps(
+-                s->dxvk, dx_format.dxgi_format, include_8x, value);
++                s->dxvk, dx_format.dxgi_format, include_8x, canonical);
++            value |= canonical & vmsvga3d_dx_devcap_umd_required_floor(index);
+         }
+ 
+         /* Native qualification may remove every operation bit for formats
+diff --git a/hw/display/vga_int.h b/hw/display/vga_int.h
+--- a/hw/display/vga_int.h
++++ b/hw/display/vga_int.h
+@@ -70,6 +70,7 @@
+     uint8_t *vram_ptr;
+     MemoryRegion vram;
+     uint32_t vram_size;
++    uint32_t vbe_report_size; /* optional cap for Bochs VBE / UEFI GOP mode enumeration */
+     uint32_t vram_size_mb; /* property */
+     uint32_t vbe_size;
+     uint32_t vbe_size_mask;
+diff --git a/hw/display/vga.c b/hw/display/vga.c
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -708,7 +708,8 @@
+             val = s->vbe_regs[s->vbe_index];
+         }
+     } else if (s->vbe_index == VBE_DISPI_INDEX_VIDEO_MEMORY_64K) {
+-        val = s->vbe_size / (64 * KiB);
++        val = (s->vbe_report_size ? MIN(s->vbe_size, s->vbe_report_size)
++                                  : s->vbe_size) / (64 * KiB);
+     } else {
+         val = 0;
+     }
