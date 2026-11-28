@@ -34,13 +34,27 @@ export DXVK_LOG_PATH="${DXVK_LOG_PATH:-$ROOT/logs}"
 # BIOS/firmware images shipped with the runtime.
 QEMU_DATA="${QEMU_DATA:-$ROOT/runtime/share/qemu}"
 
+# Optional high-performance HVDBT accelerator (requires runtime built with
+# `build/build-from-source.sh --hvdbt` from VirtualIntelMacOnAppleSilicon).
+HVDBT="${HVDBT:-0}"
 MEM="${MEM:-4096}"
-VM_CPUS="${VM_CPUS:-3}"          # 1 socket x N cores (Windows client editions
-                                 # only use 2 sockets). 3 balances speed against
-                                 # x86-on-ARM memory-ordering crashes seen at 4.
+if [ "$HVDBT" = "1" ]; then
+    export LC_HVDBT="${LC_HVDBT:-1}"
+    export LC_HVDBT_FAST_FLAGS="${LC_HVDBT_FAST_FLAGS:-1}"
+    export LC_HVDBT_FEX="${LC_HVDBT_FEX:-0}"
+    export AERO_RUNTIME_DIR="${AERO_RUNTIME_DIR:-$ROOT/runtime}"
+    VM_CPUS="${VM_CPUS:-$(sysctl -n hw.perflevel0.logicalcpu 2>/dev/null || echo 8)}"
+    CPU_MODEL="${CPU_MODEL:-Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+x2apic,+invtsc,model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K}"
+    VMVGA_DEVICE="${VMVGA_DEVICE:-vmware-svga}"
+else
+    VM_CPUS="${VM_CPUS:-3}"          # 1 socket x N cores (Windows client editions
+                                     # only use 2 sockets). 3 balances speed against
+                                     # x86-on-ARM memory-ordering crashes seen at 4.
+    CPU_MODEL="${CPU_MODEL:-max}"
+    VMVGA_DEVICE="${VMVGA_DEVICE:-vmvga}"
+fi
 TCG_THREAD="${TCG_THREAD:-multi}"  # one host thread per vCPU; =single is safer
 TB_SIZE="${TB_SIZE:-2048}"       # TCG translation cache, MiB
-CPU_MODEL="${CPU_MODEL:-max}"
 HPET="${HPET:-on}"
 VMVGA_DEBUG="${VMVGA_DEBUG:-off}"
 VGPU_GENERATION="${VGPU_GENERATION:-9}"
@@ -173,7 +187,7 @@ args+=(
     # -display sdl is required: the 3D path presents through QEMU's SDL window.
     -display "sdl,window-close=$WINDOW_CLOSE"
     -vga none
-    -device "vmvga,vgpu=$VGPU_GENERATION,debug=$VMVGA_DEBUG,vgamem_mb=${VRAM_MB:-512}"
+    -device "$VMVGA_DEVICE,vgpu=$VGPU_GENERATION,debug=$VMVGA_DEBUG,vgamem_mb=${VRAM_MB:-512}"
     "${DISK_ARGS[@]}"
     -netdev user,id=net0
     -device "$NIC,netdev=net0"

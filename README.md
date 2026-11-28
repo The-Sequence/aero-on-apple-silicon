@@ -22,7 +22,10 @@ The x86 CPU is still emulated (QEMU TCG), because Apple Silicon cannot virtualiz
 - **Resizing works like VMware Tools, without VMware Tools.** Windows switches to the exact size of the Mac window, full screen included, and the picture stays sharp on a Retina display.
 - **Windows Media Center runs full screen** (menus, photo slideshows and HD video), and audio plays at the correct speed.
 - **Copy and paste between the Mac and Windows** (clipboard sharing through SPICE).
-- **Multi-core guests** (multi-threaded TCG): one virtual CPU per performance core. Windows Experience Index 5.9 on an M4 Pro (processor 6.3, memory 7.9, disk 7.9).
+- **DirectX 11 (Feature Level 11_0) & WDDM 2.0 (`vgpu=11`)** on Windows 10 / 11 / Server 2022 with VMware Tools 13.x (`vm3dmp.sys` 9.17.x) + DXVK D3D11/DXGI on MoltenVK.
+- **High-throughput networking (10×–72× faster on default `e1000` + SLIRP)** via end-to-end SLIRP backpressure and virtual interrupt moderation capping (up to ~647 MB/s push / ~752 MB/s HTTP pull without changing guest NIC drivers).
+- **Optional High-Performance HVDBT QEMU backend (`--hvdbt` / `HVDBT=1`)** integrating [VirtualIntelMacOnAppleSilicon](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon/tree/aero-svga3d) (Apple Silicon HVF + EL1 bare-metal Monitor + x86-64→ARM64 DBT) for near-native x86-64 guest CPU performance (7-Zip ~110K MIPS, Geekbench 7 multi-core 11,768, Windows 7 WinSAT CPU 7.9 / Aero 6.0).
+- **Multi-core guests** (multi-threaded TCG, or HVDBT): one virtual CPU per performance core. Windows Experience Index 5.9 on an M4 Pro under TCG (processor 6.3, memory 7.9, disk 7.9), and up to 7.9 CPU under HVDBT.
 
 ## What doesn't, yet
 
@@ -31,9 +34,9 @@ The x86 CPU is still emulated (QEMU TCG), because Apple Silicon cannot virtualiz
 - **Video in Windows Media Player can stay black in a window** while it plays fine full screen. Under investigation.
 - **CPU-heavy things are slow**, because x86 is emulated. 3DMark06 runs at roughly 9–27 fps, and QEMU's command processing is the current bottleneck, not the GPU.
 - **3DMark06 can still fail** with `D3DERR_DEVICELOST` in some runs.
-- **No DirectX 10/11.** Only D3D9-class 3D, which is what Aero and older games use.
-- **The first boot and the welcome screen can be slow to draw.** The Windows 7 login wallpaper is decoded on the emulated CPU; a plain-colour desktop background avoids it.
-- Only tested with Windows 7 SP1 x64 and Vista SP2 x64.
+- **DirectX 10/11 (`vgpu=11`)** is now supported for WDDM 2.0 guests (Windows 10/11/Server 2022) when `libdxvk_d3d11.0.dylib` + `libdxvk_dxgi.0.dylib` are built (`build/build-from-source.sh`); Windows 7/Vista continue to default to `vgpu=9` (D3D9).
+- **The first boot and the welcome screen can be slow to draw under TCG.** The Windows 7 login wallpaper is decoded on the emulated CPU; a plain-colour desktop background (or building with `--hvdbt`) avoids it.
+- Tested with Windows 7 SP1 x64, Vista SP2 x64, Windows Server 2022 x64 (`vgpu=11` WDDM 2.0 / D3D11 FL 11_0), and Windows 11 25H2 PE (`vgpu=11` WDDM 2.0 / D3D11 FL 11_0).
 
 ## How it got here
 
@@ -125,6 +128,8 @@ MODE=setup ./Start-Windows7.command                              # boot with the
 | `MEM` | 4096 | guest RAM in MB |
 | `TB_SIZE` | 1024 | TCG translation cache in MiB |
 | `AUDIO_DEVICE` | `hda` (Vista: `usb`) | `hda`, `usb` or `none` |
+| `HVDBT` | `0` | set to `1` to run with the high-performance HVDBT QEMU built via `build/build-from-source.sh --hvdbt` |
+| `VGPU_GENERATION` | `9` | `9` (D3D9 / Vista & Win7), `10`, or `11` (WDDM 2.0 + D3D11 FL `11_0` for Win10/11/Server 2022) |
 | `EXPERIMENTAL_OFF` | unset | set to 1 to disable every opt-in fix, for bisecting |
 
 Every rendering fix has its own switch, listed in [`build/run-vm.sh`](build/run-vm.sh) and explained in [TECHNICAL.md](TECHNICAL.md).
