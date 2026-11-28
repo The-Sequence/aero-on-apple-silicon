@@ -1,0 +1,222 @@
+diff --git a/hw/net/e1000.c b/hw/net/e1000.c
+index 2f57ccb9..f65c70c2 100644
+--- a/hw/net/e1000.c
++++ b/hw/net/e1000.c
+@@ -359,16 +359,19 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
+         mit_update_delay(&mit_delay, s->mac_reg[ITR]);
+ 
+         /*
+-         * According to e1000 SPEC, the Ethernet controller guarantees
+-         * a maximum observable interrupt rate of 7813 interrupts/sec.
+-         * Thus if mit_delay < 500 then the delay should be set to the
+-         * minimum delay possible which is 500.
++         * Respect guest-disabled moderation (mit_delay == 0) instead of
++         * forcing a 128 us floor (500 * 256 ns), and cap virtual coalescing
++         * at ~16 us (64 * 256 ns) so burst interrupts still coalesce without
++         * stalling low-window backends (e.g. SLIRP 64 KiB TCP window).
+          */
+-        mit_delay = (mit_delay < 500) ? 500 : mit_delay;
+-
+-        s->mit_timer_on = 1;
+-        timer_mod(s->mit_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+-                  mit_delay * 256);
++        if (mit_delay > 64) {
++            mit_delay = 64;
++        }
++        if (mit_delay > 0) {
++            s->mit_timer_on = 1;
++            timer_mod(s->mit_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      (int64_t)mit_delay * 256);
++        }
+         s->mit_ide = 0;
+     }
+ 
+@@ -422,6 +425,7 @@ static void e1000_reset_hold(Object *obj, ResetType type)
+     timer_del(d->autoneg_timer);
+     timer_del(d->mit_timer);
+     timer_del(d->flush_queue_timer);
++    qemu_purge_queued_packets(qemu_get_queue(d->nic));
+     d->mit_timer_on = 0;
+     d->mit_irq_level = 0;
+     d->mit_ide = 0;
+@@ -988,7 +992,7 @@ e1000_receive_iov(NetClientState *nc, const struct iovec *iov, int iovcnt)
+     total_size = size + e1000x_fcs_len(s->mac_reg);
+     if (!e1000_has_rxbufs(s, total_size)) {
+         e1000_receiver_overrun(s, total_size);
+-        return -1;
++        return 0;
+     }
+     do {
+         desc_size = total_size - desc_offset;
+diff --git a/hw/net/e1000e_core.c b/hw/net/e1000e_core.c
+index b87a9f16..4dc87ef5 100644
+--- a/hw/net/e1000e_core.c
++++ b/hw/net/e1000e_core.c
+@@ -51,8 +51,10 @@
+ 
+ #include "trace.h"
+ 
+-/* No more then 7813 interrupts per second according to spec 10.2.4.2 */
+-#define E1000E_MIN_XITR     (500)
++/* Virtual interrupt throttling cap (~16 us) avoids stalling low-window backends
++ * such as SLIRP while still coalescing synchronous packet bursts. */
++#define E1000E_MIN_XITR          (64)
++#define E1000E_MAX_INTR_DELAY_NS (16000)
+ 
+ #define E1000E_MAX_TX_FRAGS (64)
+ 
+@@ -108,6 +110,10 @@ e1000e_intrmgr_rearm_timer(E1000IntrDelayTimer *timer)
+     int64_t delay_ns = (int64_t) timer->core->mac[timer->delay_reg] *
+                                  timer->delay_resolution_ns;
+ 
++    if (delay_ns > E1000E_MAX_INTR_DELAY_NS) {
++        delay_ns = E1000E_MAX_INTR_DELAY_NS;
++    }
++
+     trace_e1000e_irq_rearm_timer(timer->delay_reg << 2, delay_ns);
+ 
+     timer_mod(timer->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
+@@ -2817,7 +2823,7 @@ e1000e_set_itr(E1000ECore *core, int index, uint32_t val)
+     trace_e1000e_irq_itr_set(val);
+ 
+     core->itr_guest_value = interval;
+-    core->mac[index] = MAX(interval, E1000E_MIN_XITR);
++    core->mac[index] = interval ? MIN(interval, E1000E_MIN_XITR) : 0;
+ }
+ 
+ static void
+@@ -2829,7 +2835,7 @@ e1000e_set_eitr(E1000ECore *core, int index, uint32_t val)
+     trace_e1000e_irq_eitr_set(eitr_num, val);
+ 
+     core->eitr_guest_value[eitr_num] = interval;
+-    core->mac[index] = MAX(interval, E1000E_MIN_XITR);
++    core->mac[index] = interval ? MIN(interval, E1000E_MIN_XITR) : 0;
+ }
+ 
+ static void
+diff --git a/net/slirp.c b/net/slirp.c
+index 451c0fd1..4bc8441b 100644
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -89,6 +89,8 @@ struct GuestFwd {
+     Slirp *slirp;
+ };
+ 
++#define SLIRP_MAX_QUEUED_PACKETS 256
++
+ typedef struct SlirpState {
+     NetClientState nc;
+     QTAILQ_ENTRY(SlirpState) entry;
+@@ -99,6 +101,7 @@ typedef struct SlirpState {
+     gchar *smb_dir;
+ #endif
+     GSList *fwd;
++    unsigned int queued_packets;
+ } SlirpState;
+ 
+ static struct slirp_config_str *slirp_configs;
+@@ -116,12 +119,25 @@ static void slirp_smb_cleanup(SlirpState *s);
+ static inline void slirp_smb_cleanup(SlirpState *s) { }
+ #endif
+ 
++static void net_slirp_send_completed(NetClientState *nc, ssize_t len)
++{
++    SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
++
++    if (s->queued_packets > 0) {
++        s->queued_packets--;
++    }
++    if (s->queued_packets == 0) {
++        qemu_notify_event();
++    }
++}
++
+ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
+                                      void *opaque)
+ {
+     SlirpState *s = opaque;
+     uint8_t min_pkt[ETH_ZLEN];
+     size_t min_pktsz = sizeof(min_pkt);
++    ssize_t ret;
+ 
+     if (net_peer_needs_padding(&s->nc)) {
+         if (eth_pad_short_frame(min_pkt, &min_pktsz, pkt, pkt_len)) {
+@@ -130,6 +146,16 @@ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
+         }
+     }
+ 
++    if (s->queued_packets < SLIRP_MAX_QUEUED_PACKETS) {
++        ret = qemu_send_packet_async(&s->nc, pkt, pkt_len,
++                                     net_slirp_send_completed);
++        if (ret == 0) {
++            s->queued_packets++;
++            return pkt_len;
++        }
++        return ret;
++    }
++
+     return qemu_send_packet(&s->nc, pkt, pkt_len);
+ }
+ 
+@@ -329,15 +355,23 @@ static int slirp_poll_to_gio(int events)
+     return ret;
+ }
+ 
++typedef struct SlirpPollCtx {
++    GArray *pollfds;
++    bool pause_in;
++} SlirpPollCtx;
++
+ static int net_slirp_add_poll(slirp_os_socket fd, int events, void *opaque)
+ {
+-    GArray *pollfds = opaque;
++    SlirpPollCtx *ctx = opaque;
++    if (ctx->pause_in) {
++        events &= ~SLIRP_POLL_IN;
++    }
+     GPollFD pfd = {
+         .fd = fd,
+         .events = slirp_poll_to_gio(events),
+     };
+-    int idx = pollfds->len;
+-    g_array_append_val(pollfds, pfd);
++    int idx = ctx->pollfds->len;
++    g_array_append_val(ctx->pollfds, pfd);
+     return idx;
+ }
+ 
+@@ -377,10 +411,15 @@ static void net_slirp_poll_notify(Notifier *notifier, void *data)
+     SlirpState *s = container_of(notifier, SlirpState, poll_notifier);
+ 
+     switch (poll->state) {
+-    case MAIN_LOOP_POLL_FILL:
++    case MAIN_LOOP_POLL_FILL: {
++        SlirpPollCtx ctx = {
++            .pollfds = poll->pollfds,
++            .pause_in = s->queued_packets > 0,
++        };
+         slirp_pollfds_fill_socket(s->slirp, &poll->timeout,
+-                                  net_slirp_add_poll, poll->pollfds);
++                                  net_slirp_add_poll, &ctx);
+         break;
++    }
+     case MAIN_LOOP_POLL_OK:
+     case MAIN_LOOP_POLL_ERR:
+         slirp_pollfds_poll(s->slirp, poll->state == MAIN_LOOP_POLL_ERR,
+@@ -665,6 +704,16 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+     cfg.vnameserver6 = ip6_dns;
+     cfg.vdnssearch = dnssearch;
+     cfg.vdomainname = vdomainname;
++    {
++        const char *mtu_env = getenv("QEMU_SLIRP_MTU");
++        if (mtu_env && *mtu_env) {
++            unsigned long mtu = strtoul(mtu_env, NULL, 10);
++            if (mtu >= 576 && mtu <= 65521) {
++                cfg.if_mtu = mtu;
++                cfg.if_mru = mtu;
++            }
++        }
++    }
+     s->slirp = slirp_new(&cfg, &slirp_cb, s);
+     QTAILQ_INSERT_TAIL(&slirp_stacks, s, entry);
+ 
