@@ -39,7 +39,7 @@ QEMU_VER=9.2.2
 QEMU_TARBALL_URL="https://download.qemu.org/qemu-$QEMU_VER.tar.xz"
 HVDBT_REPO="${HVDBT_REPO:-https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon.git}"
 HVDBT_BRANCH="${HVDBT_BRANCH:-aero-svga3d}"
-HVDBT_COMMIT="${HVDBT_COMMIT:-aa553dd9a3734fc975e26d7372308a6fd0d89594}"
+HVDBT_COMMIT="${HVDBT_COMMIT:-68c23293c94c35dd25274b5169ca9d13c335dc64}"
 DXVK_REPO="https://github.com/doitsujin/dxvk.git"
 DXVK_COMMIT="40e01640396d03f9fddeb697f5ee00ae893ecb75"
 DXBC_SPIRV_COMMIT="bf14419e5fa7eacb817b7b632f03cb61d61bbad7"
@@ -104,6 +104,8 @@ else
         ( cd "qemu-$QEMU_VER" && patch -p1 < "$ROOT/patches/qemu-sdl-clipboard-cursor.patch" )
         say "Applying SLIRP backpressure + e1000/e1000e interrupt moderation patch"
         ( cd "qemu-$QEMU_VER" && patch -p1 < "$ROOT/patches/qemu-slirp-e1000-perf.patch" )
+        say "Applying HPET 32-bit comparator wraparound + SETVAL race patch"
+        ( cd "qemu-$QEMU_VER" && patch -p1 < "$ROOT/patches/qemu-hpet-32bit-wrap.patch" )
     fi
     if [ ! -f "$WORK/qemu-build/build.ninja" ]; then
         mkdir -p "$WORK/qemu-build"
