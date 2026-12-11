@@ -39,7 +39,8 @@ QEMU_VER=9.2.2
 QEMU_TARBALL_URL="https://download.qemu.org/qemu-$QEMU_VER.tar.xz"
 HVDBT_REPO="${HVDBT_REPO:-https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon.git}"
 # Track the permanent aero-svga3d branch by default; override with HVDBT_REF (or legacy HVDBT_COMMIT / HVDBT_BRANCH).
-HVDBT_REF="${HVDBT_REF:-${HVDBT_COMMIT:-${HVDBT_BRANCH:-aero-svga3d}}}"
+# The aero-svga3d branch no longer exists upstream; --hvdbt is experimental and untested here.
+HVDBT_REF="${HVDBT_REF:-${HVDBT_COMMIT:-${HVDBT_BRANCH:-main}}}"
 DXVK_REPO="https://github.com/doitsujin/dxvk.git"
 DXVK_COMMIT="40e01640396d03f9fddeb697f5ee00ae893ecb75"
 DXBC_SPIRV_COMMIT="bf14419e5fa7eacb817b7b632f03cb61d61bbad7"
@@ -118,6 +119,8 @@ else
         ( cd "qemu-$QEMU_VER" && patch -p1 < "$ROOT/patches/qemu-slirp-e1000-perf.patch" )
         say "Applying HPET 32-bit comparator wraparound + SETVAL race patch"
         ( cd "qemu-$QEMU_VER" && patch -p1 < "$ROOT/patches/qemu-hpet-32bit-wrap.patch" )
+        say "Applying QEMU 9.2.2 build fixes for the patches above"
+        ( cd "qemu-$QEMU_VER" && patch -p1 < "$ROOT/patches/qemu-9.2.2-build-fixes.patch" )
     fi
     if [ ! -f "$WORK/qemu-build/build.ninja" ]; then
         mkdir -p "$WORK/qemu-build"

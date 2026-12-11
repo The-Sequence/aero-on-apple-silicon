@@ -1,0 +1,23 @@
+diff -ruN a/hw/display/vmware_vga.c b/hw/display/vmware_vga.c
+--- a/hw/display/vmware_vga.c	2026-12-11 08:25:00
++++ b/hw/display/vmware_vga.c	2026-12-11 08:25:00
+@@ -30,6 +30,7 @@
+ */
+ 
+ #include "qemu/osdep.h" /* Required to be the first #include */
++#include "qemu/units.h"
+ #include "qapi/error.h"
+ #include "qemu/main-loop.h"
+ #include "exec/target_page.h"
+diff -ruN a/ui/sdl2-2d.c b/ui/sdl2-2d.c
+--- a/ui/sdl2-2d.c	2026-12-11 08:25:00
++++ b/ui/sdl2-2d.c	2026-12-11 08:25:00
+@@ -176,7 +176,7 @@
+ 
+     assert(!scon->opengl);
+     scon->in_refresh = true;
+-    qemu_console_hw_update(dcl->con);
++    graphic_hw_update(dcl->con);
+     scon->in_refresh = false;
+     if (scon->updates) {
+         sdl2_2d_present(scon);

@@ -28,7 +28,7 @@ reg add "HKCU\Control Panel\Colors" /v Background /t REG_SZ /d "30 70 140" /f >n
 
 echo Firefox: fewer content processes (less emulated CPU per page)...
 for /d %%P in ("%APPDATA%\Mozilla\Firefox\Profiles\*") do (
-  echo user_pref("dom.ipc.processCount", 2);>> "%%P\user.js"
+  echo user_pref^("dom.ipc.processCount", 2^);>> "%%P\user.js"
 )
 
 echo Done. Reboot Windows for everything to take effect.
